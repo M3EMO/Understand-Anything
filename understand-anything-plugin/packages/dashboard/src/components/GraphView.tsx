@@ -123,85 +123,111 @@ export const STRUCTURAL_VISIBLE_TYPES = new Set<string>([
 function TourFitView() {
   const tourHighlightedNodeIds = useDashboardStore((s) => s.tourHighlightedNodeIds);
   const setTourFitPending = useDashboardStore((s) => s.setTourFitPending);
-  const { fitView, getInternalNode } = useReactFlow();
+  const { fitView, getInternalNode, setCenter } = useReactFlow();
   // Subscribe to React Flow's user-node array so this effect re-fires when
-  // the node set changes (e.g. Stage 2 finally lands the highlighted ids
-  // after the per-step RAF window already gave up). The RAF poll inside
-  // covers the common fast path; the `nodes` dep covers slow Stage 2.
+  // the node set changes (e.g. Stage 2 finally lands the highlighted ids).
   const nodes = useNodes();
   const fittedKeyRef = useRef<string>("");
-  const fallbackKeyRef = useRef<string>("");
+  // PATCH LOCAL (2026-08-11, ver setup-trabajo/patches/README.md):
+  // - Poll por setInterval en vez de requestAnimationFrame: RAF se congela en
+  //   tabs/panes no visibles y el deadline de "frames" nunca corria; los timers
+  //   siguen corriendo (throttleados) y el poll es por TIEMPO, no por frames.
+  // - El presupuesto de tiempo vive en un ref keyed por paso: los re-fires del
+  //   efecto (la dep `nodes` oscila durante el layout) ya no resetean el reloj.
+  // - Tier intermedio: nodos hallados pero sin medir (hidden dentro de un
+  //   cluster aun colapsado) -> setCenter sobre position (fitView filtra nodos
+  //   sin medir y seria un no-op silencioso).
+  const stepClockRef = useRef<{ key: string; since: number }>({ key: "", since: 0 });
 
   useEffect(() => {
     const targetKey = tourHighlightedNodeIds.join("\n");
     if (targetKey === "") {
       fittedKeyRef.current = "";
-      fallbackKeyRef.current = "";
       setTourFitPending(false);
       return;
     }
     if (targetKey === fittedKeyRef.current) return;
+    if (stepClockRef.current.key !== targetKey) {
+      stepClockRef.current = { key: targetKey, since: Date.now() };
+      setTourFitPending(true);
+    }
 
-    // Poll React Flow's internal lookup directly — `useNodes()` reflects
-    // user-supplied nodes and may not fire on measure completion. Once
-    // every highlighted id has measured dimensions, `fitView({ nodes })`
-    // handles the child→absolute coordinate transform itself, which is
-    // more reliable than recomputing bbox manually.
-    const MAX_FRAMES = 240; // ~4s at 60fps
-    let frame = 0;
-    let cancelled = false;
-    let rafId = 0;
-    // After we've already shown the fallback for this step, suppress the
-    // "Locating tour highlight…" overlay on subsequent re-fires (each
-    // `nodes` change re-enters the effect, but the user has already given
-    // up waiting). The retry still runs silently in case Stage 2 lands.
-    if (fallbackKeyRef.current !== targetKey) setTourFitPending(true);
+    const READY_FIT = { duration: 500, padding: 0.35, maxZoom: 1.2, minZoom: 0.5 };
+    const FOUND_DEADLINE_MS = 800; // hallados sin medir -> centrado grueso (sin terminar)
+    const GIVEUP_MS = 6000;        // nunca midieron -> fit al container padre o general
 
+    const finish = () => {
+      fittedKeyRef.current = targetKey;
+      setTourFitPending(false);
+      window.clearInterval(timer);
+    };
+
+    // el fitView de entrada-a-capa puede pisar el nuestro (carrera de layout):
+    // re-afirmar el encuadre una vez, 1.2s despues del fit exitoso.
+    const fitClose = () => {
+      const opts = { nodes: tourHighlightedNodeIds.map((id) => ({ id })), ...READY_FIT };
+      fitView(opts);
+      window.setTimeout(() => {
+        if (stepClockRef.current.key === targetKey) fitView({ ...opts, duration: 300 });
+      }, 1200);
+    };
+
+    let coarseDone = false;
     const tick = () => {
-      if (cancelled) return;
       let ready = true;
+      let allFound = true;
       for (const id of tourHighlightedNodeIds) {
         const internal = getInternalNode(id);
+        if (!internal) allFound = false;
         if (!internal || !internal.measured?.width || !internal.measured?.height) {
           ready = false;
-          break;
         }
       }
       if (ready) {
-        fitView({
-          nodes: tourHighlightedNodeIds.map((id) => ({ id })),
-          duration: 500,
-          padding: 0.3,
-          maxZoom: 1.2,
-          minZoom: 0.4,
-        });
-        fittedKeyRef.current = targetKey;
-        fallbackKeyRef.current = "";
-        setTourFitPending(false);
+        fitClose();
+        finish();
         return;
       }
-      if (++frame < MAX_FRAMES) {
-        rafId = requestAnimationFrame(tick);
-        return;
+      const elapsed = Date.now() - stepClockRef.current.since;
+      // centrado GRUESO mientras el cluster expande: acerca la camara pero NO
+      // termina el paso — el interval sigue y remata con fitClose al medir.
+      if (!coarseDone && allFound && elapsed >= FOUND_DEADLINE_MS) {
+        let sx = 0;
+        let sy = 0;
+        let count = 0;
+        for (const id of tourHighlightedNodeIds) {
+          const internal = getInternalNode(id);
+          const pos = internal?.internals?.positionAbsolute ?? internal?.position;
+          if (pos) {
+            sx += pos.x + (internal?.measured?.width ?? 120) / 2;
+            sy += pos.y + (internal?.measured?.height ?? 40) / 2;
+            count += 1;
+          }
+        }
+        if (count > 0) {
+          coarseDone = true;
+          void setCenter(sx / count, sy / count, { zoom: 1.0, duration: 400 });
+        }
       }
-      // Highlights still not ready after the poll window. Pan into the
-      // layer so the user isn't stranded, but DON'T set fittedKeyRef —
-      // if Stage 2 lands later, a `nodes` change will re-fire this effect
-      // and we'll get another shot at the proper highlight fit.
-      // `fallbackKeyRef` prevents the fallback fitView from re-firing on
-      // every subsequent nodes update for the same step.
-      if (fallbackKeyRef.current !== targetKey) {
-        fitView({ duration: 500, padding: 0.3 });
-        fallbackKeyRef.current = targetKey;
+      if (elapsed >= GIVEUP_MS) {
+        // mejor que el layer entero: encuadrar el container PADRE (medido) de
+        // los nodos del paso, si existe.
+        const parents = [...new Set(tourHighlightedNodeIds
+          .map((id) => getInternalNode(id)?.parentId)
+          .filter((p): p is string => !!p))];
+        if (parents.length > 0) {
+          fitView({ nodes: parents.map((id) => ({ id })), duration: 500, padding: 0.2, maxZoom: 1.0 });
+        } else {
+          fitView({ duration: 500, padding: 0.3 });
+        }
+        finish();
       }
-      setTourFitPending(false);
     };
-    rafId = requestAnimationFrame(tick);
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(rafId);
-    };
-  }, [tourHighlightedNodeIds, nodes, fitView, getInternalNode, setTourFitPending]);
+
+    const timer = window.setInterval(tick, 100);
+    tick();
+    return () => window.clearInterval(timer);
+  }, [tourHighlightedNodeIds, nodes, fitView, getInternalNode, setCenter, setTourFitPending]);
 
   return null;
 }
